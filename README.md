@@ -1,108 +1,108 @@
-# 🛡️ Fraud Investigation Copilot
+# Fraud Investigation Copilot
 
-A fraud-detection and investigation tool for retail banking, combining **SQL feature
-engineering**, a **machine-learning risk model**, transparent **rules**, and **generative AI
-(Claude)** that drafts investigation summaries for a **human analyst who makes the final call**.
+Fraud detection and case investigation for retail banking. An ML model and a set of rules
+flag suspicious payments, related alerts are grouped into cases, and an LLM (Claude) drafts an
+investigation summary for each case. A human analyst makes the final decision, and every
+decision is logged next to the model's and the LLM's output.
 
-> All customers and transactions are **synthetic**. No real banking data is used.
+Built on synthetic data: 800 customers and ~115k payments over 90 days.
 
-## What it does
+## Why this project
 
-1. **Generates realistic banking data**: 800 customers, ~115,000 payments over 90 days, with
-   normal habits (home city, favourite merchants, devices), legitimate surprises (trips abroad,
-   new phones, bill-splitting bursts, big purchases) and four fraud attack patterns:
-   card testing, account takeover, card cloning (impossible travel) and high-value sprees.
-2. **Builds behavioural features in SQL** using window functions: payment velocity, rolling
-   averages, first-time device / merchant / city, travel speed between payments.
-3. **Scores every payment** with a gradient-boosting model, using a time-based split like a
-   real deployment (train on the past, test on a future month).
-4. **Groups alerts into cases** (same customer, within 24 hours) and ranks them by risk.
-5. **Claude drafts an investigation summary** for each case: assessment, key evidence,
-   innocent explanations, recommended actions and questions for the customer.
-6. **The analyst decides** (confirm fraud / false positive / escalate) with a written reason.
-   Every decision is stored in an audit log next to what the AI suggested.
+Most fraud alerts are false positives. Analysts spend much of their time pulling together
+transaction history to work out whether an alert is real. I wanted to see how far an LLM could
+take over that write-up work, while keeping the decision, and the accountability, with a person.
 
-## Results (unseen test month)
+## Pipeline
+
+```
+transactions (SQLite)
+   │  window functions: velocity, rolling baselines, first-seen device / merchant / city
+   ▼
+features ──► rules                                              ┐
+         └─► HistGradientBoosting (time-based split)            ┘──► alerts ──► cases
+                                                                                │
+                          pseudonymised case evidence (JSON) ◄──────────────────┘
+                                   │
+                                   ▼
+                     Claude → schema-constrained summary
+                                   │
+                                   ▼
+            analyst decision + reason ──► audit log
+```
+
+## Results
+
+Evaluated on the final 30 days, which the model never saw during training or threshold tuning:
 
 | Approach | Precision | Recall |
 |---|---|---|
 | Rules only | 0.10 | 0.56 |
-| ML model only | 0.86 | 0.98 |
-| Model + critical rules (used for alerts) | 0.83 | 0.99 |
+| Gradient boosting | 0.86 | 0.98 |
+| Model + impossible-travel rule (production setting) | 0.83 | 0.99 |
 
-PR-AUC on the test month: **0.97**. Rules alone would bury analysts in false alarms (9 of 10
-alerts wrong). The model cuts that sharply while catching more fraud. The data is synthetic,
-so treat these numbers as a demonstration of the method, not a real-world benchmark.
+PR-AUC 0.97. The data is synthetic, so these numbers show the approach works, not what it
+would score on a real bank's data.
 
-## Architecture
+## Design decisions
 
-```
-transactions (SQLite)
-   │  SQL window functions: velocity, rolling averages, first-time device / merchant / city
-   ▼
-features ──► rules (transparent)                                ┐
-         └─► ML model (HistGradientBoosting, time-based split)  ┘──► alerts ──► cases
-                                                                                │
-                          pseudonymised evidence (JSON) ◄───────────────────────┘
-                                   │
-                                   ▼
-                Claude drafts a structured investigation summary (JSON schema)
-                                   │
-                                   ▼
-            analyst decides ──► audit log (decision + reason + AI's assessment)
-```
+**Synthetic data with deliberate overlap.** My first version reached PR-AUC 1.0, which only
+showed that the fraud was too easy to spot. I added legitimate behaviour that resembles fraud:
+trips abroad, new phones, UPI bill-splitting bursts, night-time spending and big one-off
+purchases. I also made the fraud subtler, for example attacks from the victim's own device,
+daytime account takeovers and smaller amounts.
 
-## Responsible AI design
+**Features in SQL.** Velocity, rolling averages and first-seen flags are computed with SQLite
+window functions (`RANGE BETWEEN 3600 PRECEDING`, `ROW_NUMBER() OVER (PARTITION BY customer, device)`),
+much as they would be computed in a warehouse.
 
-- **Human in the loop:** the AI recommends, the analyst decides, and every decision needs a reason.
-- **Data minimisation:** Claude receives pseudonymous ids and behavioural facts only. It never
-  sees names, and device ids are masked.
-- **Structured output:** responses follow a fixed JSON schema, so they can be displayed, stored
-  and audited.
-- **Balanced prompting:** Claude is told to weigh innocent explanations, because false positives
-  hurt genuine customers.
-- **Graceful degradation:** if the AI is unavailable, a template summary keeps the workflow running.
-- **Auditability:** the "AI vs analyst" view shows where humans and the AI disagree.
+**Time-based split, not random.** Days 0–44 for training, days 45–59 to choose the alert
+threshold, days 60–89 for testing. A random split would leak future behaviour into training.
 
-## Run it locally
+**No class re-weighting.** `class_weight="balanced"` squeezed every alert's score into
+0.98–0.99, which made the scores useless for prioritising cases. Without it, scores spread out
+and the threshold handles the class imbalance. In the current run, every case ranked critical
+or high is real fraud.
 
-Requires Python 3.10+.
+**Velocity is a signal, not an alert.** On its own the velocity rule fired on hundreds of
+legitimate UPI bursts, so it now feeds the model rather than raising alerts directly.
+
+**LLM guardrails.**
+- Claude receives pseudonymised evidence only: no names, and masked device ids.
+- Output is constrained to a JSON schema covering assessment, evidence, innocent explanations,
+  recommended actions and questions for the customer.
+- The prompt asks Claude to weigh innocent explanations, because blocking a genuine customer
+  has a real cost.
+- The LLM recommends; an analyst must record a decision and a reason. The audit log keeps both
+  the LLM's assessment and the human decision, so disagreements can be reviewed.
+- If the API is unavailable, a rule-based template summary is used, so the workflow keeps running.
+
+## Running it
 
 ```bash
-python -m venv .venv
-.venv\Scripts\activate            # Windows  (macOS/Linux: source .venv/bin/activate)
+python -m venv .venv && .venv\Scripts\activate
 pip install -r requirements.txt
-
-python -m src.pipeline            # generate data, train the model, build cases (~10 s)
-streamlit run app.py              # open http://localhost:8501
+python -m src.pipeline     # generate data, train, build cases
+streamlit run app.py
 ```
 
-### Turning on the AI summaries
+LLM summaries need `ANTHROPIC_API_KEY` set in `.env` (see `.env.example`). Without it, the app
+falls back to template summaries.
 
-The app works without an API key (it shows template summaries). For Claude's analysis,
-copy `.env.example` to `.env` and paste a key from
-[console.anthropic.com](https://console.anthropic.com):
+## Layout
 
-```
-ANTHROPIC_API_KEY=sk-ant-...
-```
+| Path | Purpose |
+|---|---|
+| `src/generate_data.py` | synthetic customers, behaviour and fraud scenarios |
+| `src/features.py` | SQL window-function features |
+| `src/detect.py` | rules, model training, evaluation, case grouping |
+| `src/copilot.py` | evidence builder, LLM call, audit log |
+| `app.py` | Streamlit dashboard: alert queue, case investigation, model metrics |
 
-`.env` is git-ignored, so your key is never committed. Each summary is a single request
-to `claude-opus-5-5` and costs a few cents.
+## Next steps
 
-## Project structure
+- Run the pipeline on a public dataset (PaySim) alongside the synthetic data
+- Evaluate the LLM summaries against analyst decisions
+- SHAP-based per-alert explanations
 
-```
-app.py                  Streamlit dashboard (queue, investigation, model performance)
-src/config.py           Settings and reference data
-src/generate_data.py    Synthetic customers, payments and fraud attacks
-src/features.py         SQL window-function features + pandas
-src/detect.py           Rules, ML model, evaluation, case building
-src/copilot.py          Evidence builder, Claude summary, audit log
-src/pipeline.py         Runs everything end to end
-```
-
-## Tech stack
-
-Python · SQL (SQLite window functions) · pandas · scikit-learn · Claude API (Anthropic SDK,
-structured outputs) · Streamlit · Plotly
+**Stack:** Python, SQL (SQLite), pandas, scikit-learn, Anthropic API, Streamlit, Plotly
